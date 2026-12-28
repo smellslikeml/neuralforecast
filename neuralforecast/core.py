@@ -1,11 +1,16 @@
 __all__ = ['NeuralForecast']
 
 
+import functools
+import inspect
+import io
+import json
+import os
 import pickle
 import warnings
 from copy import deepcopy
 from itertools import chain
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import fsspec
 import numpy as np
@@ -22,7 +27,16 @@ from coreforecast.scalers import (
 )
 from utilsforecast.compat import DataFrame, DFType, Series, pl_DataFrame, pl_Series
 from utilsforecast.validation import validate_freq
-from neuralforecast.common.enums import ExplainerEnum
+from neuralforecast._serialization import (
+    decode_dataset,
+    decode_mapping,
+    encode_dataset,
+    encode_mapping,
+    ensure_trusted_path,
+    load_tensors,
+    save_tensors,
+)
+from neuralforecast.common.enums import ALL_EXPLAINERS, ExplainerEnum
 from neuralforecast.models import (
     GRU,
     KAN,
@@ -70,10 +84,11 @@ from neuralforecast.utils import (
     DEFAULT_QUANTILE_GRID,
     PredictionIntervals,
     VALID_SIMULATION_METHODS,
+    _format_level,
     get_prediction_interval_method,
     level_to_quantiles,
-    quantiles_to_level,
     sample_from_quantiles,
+    uncross_quantiles,
 )
 
 from .common._base_auto import BaseAuto, MockTrial
@@ -288,6 +303,178 @@ MODEL_FILENAME_DICT = {
 }
 
 
+
+class _RestrictedUnpickler(pickle.Unpickler):
+    """Reconstructs only an explicit set of classes.
+
+    Best-effort for the two legacy sidecars whose contents allow it, not a
+    general hardening of pickle: `dataset.pkl` holds tensors, so restoring it
+    needs `torch.storage._load_from_bytes` -- itself an unrestricted load -- and
+    is refused outright instead. Allowlist additions are security review.
+    """
+
+    def find_class(self, module, name):
+        full = f"{module}.{name}"
+        if full in _V1_SIDECAR_DENIED:
+            raise pickle.UnpicklingError(
+                f"{full} is explicitly denied: reconstructing it would re-open "
+                f"the unrestricted deserialization this reader exists to avoid."
+            )
+        allowed = _v1_sidecar_allowlist()
+        if full not in allowed:
+            raise pickle.UnpicklingError(
+                f"{full} is not on the allowlist for restricted loading."
+            )
+        return allowed[full]
+
+
+# Globals that may never be allowlisted, whatever a future contributor needs.
+_V1_SIDECAR_DENIED = frozenset(
+    {
+        "torch.storage._load_from_bytes",
+        "pandas._libs.internals._unpickle_block",
+        "pandas._libs.arrays.__pyx_unpickle_NDArrayBacked",
+    }
+)
+
+# Withheld pending security review: a `configuration.pkl` holding fitted
+# scalers, conformity scores or an index also needs numpy and pandas helpers.
+_V1_SIDECAR_EXTRA: dict = {}
+
+
+def _v1_sidecar_allowlist():
+    allowed = {
+        "neuralforecast.utils.PredictionIntervals": PredictionIntervals,
+    }
+    for factory in _type2scaler.values():
+        cls = type(factory())
+        allowed[f"{cls.__module__}.{cls.__qualname__}"] = cls
+    allowed.update(_V1_SIDECAR_EXTRA)
+    return allowed
+
+
+def _restricted_pickle_load(path, what):
+    with fsspec.open(path, "rb") as f:
+        data = f.read()
+    try:
+        return _RestrictedUnpickler(io.BytesIO(data)).load()
+    except Exception as e:
+        raise ValueError(
+            f"Cannot safely load the legacy {what} at {path}. {e} Convert the "
+            f"directory from a trusted environment with "
+            f"`python -m neuralforecast.migrate {os.path.dirname(path)}`, or pass "
+            f"`allow_pickle=True` to read it with pickle, which executes any code "
+            f"the files contain."
+        ) from e
+
+
+def _warn_pickle(path):
+    warnings.warn(
+        f"Reading {path} with pickle, which executes any code it contains. Only "
+        f"load directories from a trusted source. Convert it with "
+        f"`python -m neuralforecast.migrate {os.path.dirname(path)}`.",
+        UserWarning,
+        stacklevel=3,
+    )
+
+
+def _load_v2_configuration(path, files):
+    with fsspec.open(f"{path}/configuration.json", "r") as f:
+        document = json.load(f)
+    tensors = {}
+    if "configuration.safetensors" in files:
+        with fsspec.open(f"{path}/configuration.safetensors", "rb") as f:
+            tensors, _ = load_tensors(f.read())
+    return decode_mapping(document["configuration"], tensors)
+
+
+def _load_v2_dataset(path, files, trust_remote):
+    if "dataset.json" not in files:
+        return None
+    with fsspec.open(f"{path}/dataset.json", "r") as f:
+        meta = json.load(f)
+    with fsspec.open(f"{path}/dataset.safetensors", "rb") as f:
+        tensors, _ = load_tensors(f.read())
+    return decode_dataset(meta, tensors, trust_remote=trust_remote)
+
+
+def _load_v1_alias_to_model(path, allow_pickle):
+    target = f"{path}/alias_to_model.pkl"
+    try:
+        if allow_pickle:
+            _warn_pickle(target)
+            with fsspec.open(target, "rb") as f:
+                return pickle.load(f)
+        return _restricted_pickle_load(target, "alias map")
+    except FileNotFoundError:
+        return {}
+
+
+def _load_v1_configuration(path, allow_pickle):
+    target = f"{path}/configuration.pkl"
+    try:
+        if allow_pickle:
+            _warn_pickle(target)
+            with fsspec.open(target, "rb") as f:
+                return pickle.load(f)
+        return _restricted_pickle_load(target, "configuration")
+    except FileNotFoundError:
+        raise Exception("No configuration found in directory.")
+
+
+def _v1_dataset_refusal(target):
+    return ValueError(
+        f"Refusing to load the legacy dataset at {target}. It stores torch "
+        f"tensors inside a plain pickle, so there is no way to read it without "
+        f"allowing arbitrary code execution. Convert the directory from a "
+        f"trusted environment with `python -m neuralforecast.migrate "
+        f"{os.path.dirname(target)}`, or save with `save_dataset=False` and pass "
+        f"`df` to `predict()`. Passing `allow_pickle=True` reads it with pickle, "
+        f"which executes any code the file contains."
+    )
+
+
+def _load_v1_dataset(path, files, allow_pickle):
+    target = f"{path}/dataset.pkl"
+    if "dataset.pkl" not in files:
+        return None
+    if not allow_pickle:
+        raise _v1_dataset_refusal(target)
+    _warn_pickle(target)
+    with fsspec.open(target, "rb") as f:
+        return pickle.load(f)
+
+
+_RESERVED_EXPLAINER_KWARGS = {
+    "inputs",
+    "baselines",
+    "target",
+    "additional_forward_args",
+    "return_convergence_delta",
+    "feature_mask",
+}
+
+
+def _validate_explainer_kwargs(explainer_class, explainer_kwargs):
+    reserved = sorted(_RESERVED_EXPLAINER_KWARGS.intersection(explainer_kwargs))
+    if reserved:
+        raise ValueError(
+            f"The explainer_kwargs keys {reserved} are reserved because "
+            "NeuralForecast builds the inputs itself and relies on Captum's defaults."
+        )
+    params = inspect.signature(explainer_class.attribute).parameters
+    accepted = set(params) - _RESERVED_EXPLAINER_KWARGS - {"self"}
+    unknown = sorted(set(explainer_kwargs) - accepted)
+    if unknown:
+        name = explainer_class.__name__
+        hint = (
+            f"Accepted keys are: {sorted(accepted)}."
+            if accepted
+            else f"{name} takes no extra arguments."
+        )
+        raise ValueError(f"Unknown explainer_kwargs for {name}: {unknown}. {hint}")
+
+
 _type2scaler = {
     "standard": LocalStandardScaler,
     "robust": lambda: LocalRobustScaler(scale="mad"),
@@ -295,6 +482,27 @@ _type2scaler = {
     "minmax": LocalMinMaxScaler,
     "boxcox": lambda: LocalBoxCoxScaler(method="loglik", lower=0.0),
 }
+
+
+def _restore_scalers(method):
+    """Restore the fitted scalers after `method`, which refits them when it gets a new `df`.
+
+    This also covers the case where `method` raises, so that later calls without `df`
+    still use the scalers fitted on the training data.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        if not self._fitted:
+            # nothing to restore, `method` raises its own error
+            return method(self, *args, **kwargs)
+        saved = self.scalers_, self.static_scalers_
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self.scalers_, self.static_scalers_ = saved
+
+    return wrapper
 
 
 class NeuralForecast:
@@ -475,18 +683,60 @@ class NeuralForecast:
             )
         df = ufp.copy_if_pandas(df, deep=False)
         for col in cols:
-            df[col] = df[col].map(self.categorical_vocab_[col]).fillna(0).astype(np.int64)
+            # map from object: a category dtype can't take the fill value 0
+            df[col] = (
+                df[col]
+                .astype(object)
+                .map(self.categorical_vocab_[col])
+                .fillna(0)
+                .astype(np.int64)
+            )
         return df
 
-    def _scalers_fit_transform(self, dataset: TimeSeriesDataset) -> None:
-        self.scalers_, self.static_scalers_ = {}, {}
-        if self.local_scaler_type is not None:
-            for i, col in enumerate(dataset.temporal_cols):
-                if col in ("available_mask", "sample_weight") or col in self.categorical_vocab_:
-                    continue
-                ga = GroupedArray(dataset.temporal[:, i].numpy(), dataset.indptr)
-                self.scalers_[col] = _type2scaler[self.local_scaler_type]().fit(ga)
-                dataset.temporal[:, i] = torch.from_numpy(self.scalers_[col].transform(ga))
+    def _fit_temporal_scalers(
+        self,
+        dataset: TimeSeriesDataset,
+        test_size: int = 0,
+        step_size: int = 1,
+        previous_scalers: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        scalers: Dict[str, Any] = {}
+        if self.local_scaler_type is None:
+            return scalers
+
+        # Fit on the available rows only, so masked rows don't move the stats.
+        mask_idx = dataset.temporal_cols.get_loc("available_mask")
+        fit_rows = dataset.temporal[:, mask_idx].numpy().astype(bool)
+        if test_size:
+            lengths = np.diff(dataset.indptr)
+            sizes = lengths - test_size
+            # A short series enters CV at the first step with available history.
+            late = sizes <= 0
+            sizes[late] = np.minimum(lengths[late], (sizes[late] - 1) % step_size + 1)
+            for start, size, end in zip(dataset.indptr[:-1], sizes, dataset.indptr[1:]):
+                fit_rows[start + size : end] = False
+        fit_indptr = np.append(0, np.cumsum(fit_rows))[dataset.indptr]
+
+        skip = ("available_mask", "sample_weight", *self.categorical_vocab_)
+        for i, col in enumerate(dataset.temporal_cols):
+            if col in skip:
+                continue
+            values = dataset.temporal[:, i].numpy()
+            ga = GroupedArray(values, dataset.indptr)
+            if previous_scalers:
+                # A stored dataset already uses the scale of its previous fit.
+                values = previous_scalers[col].inverse_transform(ga)
+                ga = GroupedArray(values, dataset.indptr)
+            fit_ga = GroupedArray(values[fit_rows], fit_indptr)
+            scalers[col] = _type2scaler[self.local_scaler_type]().fit(fit_ga)
+            dataset.temporal[:, i] = torch.from_numpy(scalers[col].transform(ga))
+        return scalers
+
+    def _scalers_fit_transform(
+        self, dataset: TimeSeriesDataset, test_size: int = 0, step_size: int = 1
+    ) -> None:
+        self.scalers_ = self._fit_temporal_scalers(dataset, test_size, step_size)
+        self.static_scalers_ = {}
         if self.local_static_scaler_type is not None and dataset.static is not None:
             for i, col in enumerate(dataset.static_cols):
                 if col in self.categorical_vocab_:
@@ -525,7 +775,9 @@ class NeuralForecast:
             data[:, i] = self.scalers_[self.target_col].inverse_transform(ga)
         return data
 
-    def _prepare_fit(self, df, static_df, id_col, time_col, target_col):
+    def _prepare_fit(
+        self, df, static_df, id_col, time_col, target_col, test_size=0, step_size=1
+    ):
         # TODO: uids, last_dates and ds should be properties of the dataset class. See github issue.
         self.id_col = id_col
         self.time_col = time_col
@@ -546,8 +798,22 @@ class NeuralForecast:
             time_col=time_col,
             target_col=target_col,
         )
-        self._scalers_fit_transform(dataset)
+        self._scalers_fit_transform(dataset, test_size, step_size)
+        # `_check_nan` only allows missing values in rows with available_mask == 0.
+        dataset.temporal.masked_fill_(dataset.temporal.isnan(), 0.0)
         return dataset, uids, last_dates, ds
+
+    @staticmethod
+    def _has_missing(s, mask=None) -> bool:
+        if isinstance(s, pd.Series):
+            missing = s.isna().to_numpy()
+        elif isinstance(s, pl_Series) and not s.dtype.is_numeric():
+            missing = s.is_null()
+        else:
+            missing = ufp.is_nan_or_none(s)
+        if not missing.any():
+            return False
+        return mask is None or bool((missing & mask).any())
 
     def _check_nan(self, df, static_df, id_col, time_col, target_col):
         cols_with_nans = []
@@ -555,16 +821,18 @@ class NeuralForecast:
         temporal_cols = [target_col] + [
             c for c in df.columns if c not in (id_col, time_col, target_col)
         ]
+        available_mask = None
         if "available_mask" in temporal_cols:
-            available_mask = df["available_mask"].to_numpy().astype(bool)
-        else:
-            available_mask = np.full(df.shape[0], True)
-
-        df_to_check = ufp.filter_with_mask(df, available_mask)
+            available_mask = df["available_mask"]
+            if isinstance(available_mask, pd.Series):
+                available_mask = available_mask.to_numpy()
+            available_mask = available_mask != 0
 
         if "sample_weight" in temporal_cols:
-            sw_vals = df_to_check["sample_weight"]
-            if ufp.is_nan_or_none(sw_vals).any():
+            sw_vals = df["sample_weight"]
+            if available_mask is not None:
+                sw_vals = ufp.filter_with_mask(sw_vals, available_mask)
+            if self._has_missing(sw_vals):
                 raise ValueError("sample_weight column contains NaN values.")
             if (sw_vals.to_numpy() < 0).any():
                 raise ValueError("sample_weight column must be non-negative.")
@@ -572,12 +840,12 @@ class NeuralForecast:
         for col in temporal_cols:
             if col == "sample_weight":
                 continue
-            if ufp.is_nan_or_none(df_to_check[col]).any():
+            if self._has_missing(df[col], available_mask):
                 cols_with_nans.append(col)
 
         if static_df is not None:
             for col in [x for x in static_df.columns if x != id_col]:
-                if ufp.is_nan_or_none(static_df[col]).any():
+                if self._has_missing(static_df[col]):
                     cols_with_nans.append(col)
 
         if cols_with_nans:
@@ -863,9 +1131,22 @@ class NeuralForecast:
                     f"{val_dataset.min_size} to {val_dataset.max_size}"
                 )
             val_size = val_dataset.min_size
+            train_indptr = self.dataset.indptr
             self.dataset = self.dataset.append(val_dataset)
-            _, _, self.last_dates, _ = TimeSeriesDataset.from_df(
+            _, _, self.last_dates, val_ds = TimeSeriesDataset.from_df(
                 df=val_df, id_col=id_col, time_col=time_col, target_col=target_col
+            )
+            # Match append's per-series order: training followed by validation.
+            self.ds = np.concatenate(
+                [
+                    np.concatenate(
+                        (
+                            self.ds[train_indptr[i] : train_indptr[i + 1]],
+                            val_ds[val_dataset.indptr[i] : val_dataset.indptr[i + 1]],
+                        )
+                    )
+                    for i in range(self.dataset.n_groups)
+                ]
             )
 
         if val_size is not None:
@@ -933,12 +1214,11 @@ class NeuralForecast:
         if not self._fitted:
             raise Exception("You must fit the model first.")
         if df is not None:
-            df = ufp.sort(df, by=[self.id_col, self.time_col])
-            last_times_by_id = ufp.group_by_agg(
-                df,
+            # only the last time of each series is needed, so sort the
+            # aggregated frame (one row per series) instead of the whole df
+            last_times_by_id = ufp.sort(
+                ufp.group_by_agg(df, by=self.id_col, aggs={self.time_col: "max"}),
                 by=self.id_col,
-                aggs={self.time_col: "max"},
-                maintain_order=True,
             )
             uids = last_times_by_id[self.id_col]
             last_times = last_times_by_id[self.time_col]
@@ -1018,15 +1298,18 @@ class NeuralForecast:
 
         return futr_exog | set(hist_exog)
 
-    def _get_model_names(self, add_level=False) -> List[str]:
-        names: List[str] = []
+    def _models_with_names(self):
         count_names = {"model": 0}
         for model in self.models:
             model_name = repr(model)
             count_names[model_name] = count_names.get(model_name, -1) + 1
             if count_names[model_name] > 0:
                 model_name += str(count_names[model_name])
+            yield model, model_name
 
+    def _get_model_names(self, add_level=False) -> List[str]:
+        names: List[str] = []
+        for model, model_name in self._models_with_names():
             if add_level and (
                 model.loss.outputsize_multiplier > 1
                 or isinstance(model.loss, (IQLoss, HuberIQLoss))
@@ -1158,6 +1441,7 @@ class NeuralForecast:
             ),
         )
 
+    @_restore_scalers
     def predict(
         self,
         df: Optional[Union[DataFrame, SparkDataFrame]] = None,
@@ -1221,21 +1505,8 @@ class NeuralForecast:
         else:
             h = self.h
 
-        quantiles_ = None
-        level_ = None
-        has_level = False
-        if level is not None:
-            has_level = True
-            if quantiles is not None:
-                raise ValueError("You can't set both level and quantiles.")
-            level_ = sorted(list(set(level)))
-            quantiles_ = level_to_quantiles(level_)
-
-        if quantiles is not None:
-            if level is not None:
-                raise ValueError("You can't set both level and quantiles.")
-            quantiles_ = sorted(list(set(quantiles)))
-            level_ = quantiles_to_level(quantiles_)
+        quantiles_, level_ = self._prediction_quantiles(level, quantiles)
+        has_level = level is not None
 
         needed_futr_exog = self._get_needed_futr_exog()
         if needed_futr_exog:
@@ -1271,36 +1542,11 @@ class NeuralForecast:
                 "When the model has been trained on a dataset that is split between multiple files, you must pass in a specific dataframe for prediction."
             )
 
-        # Process new dataset but does not store it.
-        # Save original scalers; when df is provided we refit on the new data
-        # but must restore afterwards so that predict() without df still works.
-        _saved_scalers = self.scalers_
-        _saved_static_scalers = self.static_scalers_
         if df is not None:
             validate_freq(df[self.time_col], self.freq)
-            dataset, uids, last_dates, _ = self._prepare_fit(
-                df=df,
-                static_df=static_df,
-                id_col=self.id_col,
-                time_col=self.time_col,
-                target_col=self.target_col,
-            )
-        else:
-            dataset = self.dataset
-            uids = self.uids
-            last_dates = self.last_dates
-            if verbose:
-                print("Using stored dataset.")
 
         # Placeholder dataframe for predictions with unique_id and ds
-        fcsts_df = ufp.make_future_dataframe(
-            uids=uids,
-            last_times=last_dates,
-            freq=self.freq,
-            h=h,
-            id_col=self.id_col,
-            time_col=self.time_col,
-        )
+        fcsts_df = self.make_future_dataframe(df, h=h)
 
         # Update and define new forecasting dataset
         if futr_df is None:
@@ -1333,6 +1579,23 @@ class NeuralForecast:
                 warnings.warn(f"Dropped {dropped_rows:,} unused rows from `futr_df`.")
             if any(ufp.is_none(futr_df[col]).any() for col in needed_futr_exog):
                 raise ValueError("Found null values in `futr_df`")
+
+        # Process new dataset but does not store it. When df is provided the scalers are refitted
+        # on the new data, and `_restore_scalers` puts the training ones back afterwards.
+        if df is not None:
+            dataset, uids, _, _ = self._prepare_fit(
+                df=df,
+                static_df=static_df,
+                id_col=self.id_col,
+                time_col=self.time_col,
+                target_col=self.target_col,
+            )
+        else:
+            dataset = self.dataset
+            uids = self.uids
+            if verbose:
+                print("Using stored dataset.")
+
         futr_df = self._encode_categoricals(futr_df)
         futr_dataset = dataset.align(
             futr_df,
@@ -1356,10 +1619,6 @@ class NeuralForecast:
         if self.scalers_:
             indptr = np.append(0, np.full(len(uids), h).cumsum())
             fcsts = self._scalers_target_inverse_transform(fcsts, indptr)
-
-        # Restore original scalers so subsequent predict() without df uses training stats.
-        self.scalers_ = _saved_scalers
-        self.static_scalers_ = _saved_static_scalers
 
         # Declare predictions pd.DataFrame
         if isinstance(fcsts_df, pl_DataFrame):
@@ -1581,6 +1840,7 @@ class NeuralForecast:
             method=method,
         )  # (n_series, n_paths, H)
 
+    @_restore_scalers
     def simulate(
         self,
         df: Optional[Union[DataFrame, SparkDataFrame]] = None,
@@ -1626,7 +1886,8 @@ class NeuralForecast:
         Returns:
             pandas or polars DataFrame: Long-format DataFrame with columns
                 [``unique_id``, ``ds``, ``sample_id``, model_1, model_2, ...].
-                Contains ``n_series * n_paths * H`` rows.
+                Contains ``n_series * n_paths * H`` rows. Float32 quantile
+                forecasts produce float32 samples.
         """
         if not self._fitted:
             raise Exception("You must fit the model before simulating.")
@@ -1657,27 +1918,9 @@ class NeuralForecast:
 
         h = self.h
 
-        # Prepare dataset
-        # Save original scalers; when df is provided we refit on the new data
-        # but must restore afterwards so that predict() without df still works.
-        _saved_scalers = self.scalers_
-        _saved_static_scalers = self.static_scalers_
         if df is not None:
             validate_freq(df[self.time_col], self.freq)
-            dataset, uids, last_dates, _ = self._prepare_fit(
-                df=df,
-                static_df=static_df,
-                id_col=self.id_col,
-                time_col=self.time_col,
-                target_col=self.target_col,
-            )
-        else:
-            dataset = self.dataset
-            uids = self.uids
-            last_dates = self.last_dates
-            if verbose:
-                print("Using stored dataset.")
-                
+
         # Build future exogenous dataset
         needed_futr_exog = self._get_needed_futr_exog()
         if needed_futr_exog:
@@ -1692,14 +1935,7 @@ class NeuralForecast:
                     f"The following features are missing from `futr_df`: {missing}"
                 )
 
-        fcsts_df = ufp.make_future_dataframe(
-            uids=uids,
-            last_times=last_dates,
-            freq=self.freq,
-            h=h,
-            id_col=self.id_col,
-            time_col=self.time_col,
-        )
+        fcsts_df = self.make_future_dataframe(df, h=h)
 
         # Update and define new forecasting dataset (mirrors predict()'s validation)
         if futr_df is None:
@@ -1724,6 +1960,22 @@ class NeuralForecast:
                 warnings.warn(f"Dropped {dropped_rows:,} unused rows from `futr_df`.")
             if any(ufp.is_none(futr_df[col]).any() for col in needed_futr_exog):
                 raise ValueError("Found null values in `futr_df`")
+
+        # Prepare dataset. When df is provided the scalers are refitted on the new data,
+        # and `_restore_scalers` puts the training ones back afterwards.
+        if df is not None:
+            dataset, uids, _, _ = self._prepare_fit(
+                df=df,
+                static_df=static_df,
+                id_col=self.id_col,
+                time_col=self.time_col,
+                target_col=self.target_col,
+            )
+        else:
+            dataset = self.dataset
+            uids = self.uids
+            if verbose:
+                print("Using stored dataset.")
 
         # Encode categoricals with the vocabulary fitted on the training data
         # (the df-provided path already encodes via _prepare_fit).
@@ -1808,32 +2060,22 @@ class NeuralForecast:
             model_names.append(model_name)
             model_samples.append(samples)
 
-        # Build long-format DataFrame: tile fcsts_df (unique_id, ds) n_paths times
-        use_polars = isinstance(fcsts_df, pl_DataFrame)
-        if use_polars:
-            base_df = fcsts_df.to_pandas()
+        # Each path repeats the same ordered series and time columns.
+        if isinstance(fcsts_df, pd.DataFrame):
+            tiled = pd.concat([fcsts_df] * n_paths, ignore_index=True)
         else:
-            base_df = fcsts_df
-
-        n_rows = len(base_df)
-        tiled = base_df.iloc[np.tile(np.arange(n_rows), n_paths)].reset_index(
-            drop=True
+            tiled = ufp.vertical_concat([fcsts_df] * n_paths, match_categories=False)
+        tiled = ufp.assign_columns(
+            tiled, "sample_id", np.repeat(np.arange(n_paths), len(fcsts_df))
         )
-        tiled["sample_id"] = np.repeat(np.arange(n_paths), n_rows)
 
         # Flatten each model's samples to match tiled row order:
         # tiled: sample_id=0 (all series × H), sample_id=1 (all series × H), ...
         for name, samples in zip(model_names, model_samples):
             # samples: (n_series, n_paths, H) → (n_paths, n_series, H) → flat
-            tiled[name] = samples.transpose(1, 0, 2).reshape(-1)
-
-        # Restore original scalers so subsequent calls without df use training stats.
-        self.scalers_ = _saved_scalers
-        self.static_scalers_ = _saved_static_scalers
-
-        if use_polars:
-            import polars as pl_mod
-            return pl_mod.from_pandas(tiled)
+            tiled = ufp.assign_columns(
+                tiled, name, samples.transpose(1, 0, 2).reshape(-1)
+            )
         return tiled
 
     def explain(
@@ -1850,6 +2092,7 @@ class NeuralForecast:
         engine=None,
         level: Optional[List[Union[int, float]]] = None,
         quantiles: Optional[List[float]] = None,
+        explainer_kwargs: Optional[dict] = None,
         **data_kwargs,
     ):
         """(BETA) - Explain with core.NeuralForecast.
@@ -1871,6 +2114,12 @@ class NeuralForecast:
             engine (spark session): Distributed engine for inference. Only used if df is a spark dataframe or if fit was called on a spark dataframe.
             level (list of ints or floats, optional): Confidence levels between 0 and 100.
             quantiles (list of floats, optional): Alternative to level, target quantiles to predict.
+            explainer_kwargs (dict, optional): Keyword arguments passed to the Captum
+                explainer's `attribute` method, for example `n_steps` or
+                `internal_batch_size` for IntegratedGradients, and
+                `perturbations_per_eval` or `n_samples` for ShapleyValueSampling.
+                Keys that NeuralForecast sets itself, such as `inputs` and
+                `baselines`, raise a `ValueError`.
             data_kwargs (kwargs): Extra arguments to be passed to the dataset within each model.
 
         Returns:
@@ -1878,6 +2127,13 @@ class NeuralForecast:
             predictions for all fitted `models`.
             explanations (dict): Dictionary of explanations for the predictions.
         """
+        if explainer_kwargs is None:
+            explainer_kwargs = {}
+        elif not isinstance(explainer_kwargs, dict):
+            raise TypeError("explainer_kwargs must be a dict or None.")
+        else:
+            explainer_kwargs = explainer_kwargs.copy()
+
         warnings.warn("This function is beta and subject to change.")
 
         if h is None:
@@ -1901,11 +2157,14 @@ class NeuralForecast:
             )
         if not hasattr(captum.attr, explainer):
             raise ValueError(f"Explainer {explainer} is not available in captum.")
-        if explainer not in ExplainerEnum.AllExplainers:
-            all_explainers = ", ".join(ExplainerEnum.AllExplainers)
+        if explainer not in ALL_EXPLAINERS:
+            all_explainers = ", ".join(ALL_EXPLAINERS)
             raise ValueError(
                 f"Explainer {explainer} is not supported. Supported explainers are: {all_explainers}."
             )
+
+        explainer_class = captum.attr.__dict__[explainer]
+        _validate_explainer_kwargs(explainer_class, explainer_kwargs)
 
         models_to_explain = []
         skipped_models = []
@@ -1976,7 +2235,7 @@ class NeuralForecast:
             error_msg = "No models support explanations with the current configuration. "
             if any(model.RECURRENT for model in self.models) and explainer == ExplainerEnum.IntegratedGradients:
                 error_msg += (
-                    f"{ExplainerEnum.IntegratedGradients} is not compatible with recurrent models. "
+                    f"{ExplainerEnum.IntegratedGradients.value} is not compatible with recurrent models. "
                     "Either set recurrent=False or use a different explainer. "
                 )
             error_msg += (
@@ -2020,7 +2279,8 @@ class NeuralForecast:
         self.models = models_to_explain
 
         explainer_config = {
-            "explainer": captum.attr.__dict__[explainer],
+            "explainer": explainer_class,
+            "explainer_kwargs": explainer_kwargs,
             "horizons": horizons,
             "output_index": outputs,
             "series": series,
@@ -2104,6 +2364,8 @@ class NeuralForecast:
         time_col: str,
         target_col: str,
         h: int,
+        level: Optional[List[Union[int, float]]] = None,
+        quantiles: Optional[List[float]] = None,
         **data_kwargs,
     ) -> DataFrame:
         if (df is None) and not (hasattr(self, "dataset")):
@@ -2111,7 +2373,11 @@ class NeuralForecast:
 
         # When use_fitted=True we evaluate the already-fitted model on a new
         # holdout `df` without retraining.
-        restore_fitted_state = use_fitted and df is not None
+        # Conformal calibration also needs the full training dataset and its
+        # scalers back for the final fit after the internal backtest.
+        restore_fitted_state = use_fitted or (
+            self._add_level and self.local_scaler_type is not None
+        )
         _snapshot: Dict[str, object] = {}
         if restore_fitted_state:
             _snapshot = {
@@ -2160,9 +2426,17 @@ class NeuralForecast:
                         id_col=id_col,
                         time_col=time_col,
                         target_col=target_col,
+                        test_size=test_size,
+                        step_size=step_size,
                     )
                 )
             else:
+                if self.scalers_:
+                    dataset = deepcopy(self.dataset)
+                    self.scalers_ = self._fit_temporal_scalers(
+                        dataset, test_size, step_size, previous_scalers=self.scalers_
+                    )
+                    self.dataset = dataset
                 id_col, time_col, target_col = (
                     self.id_col,
                     self.time_col,
@@ -2191,7 +2465,9 @@ class NeuralForecast:
             fcsts_df = ufp.sort(fcsts_df, [id_col, "cutoff", time_col])
 
             fcsts_list: List = []
-            for model in self.models:
+            cols = []
+            quantiles_, level_ = self._prediction_quantiles(level, quantiles)
+            for model, model_name in self._models_with_names():
                 if self._add_level and (
                     model.loss.outputsize_multiplier > 1
                     or isinstance(model.loss, (IQLoss, HuberIQLoss))
@@ -2199,24 +2475,30 @@ class NeuralForecast:
                     continue
 
                 if use_fitted:
-                    _saved_model_test_size = model.get_test_size()
+                    old_test_size = model.get_test_size()
                     model.set_test_size(test_size)
-                    try:
-                        model_fcsts = model.predict(
-                            self.dataset, step_size=step_size, h=h, **data_kwargs
-                        )
-                    finally:
-                        model.set_test_size(_saved_model_test_size)
                 else:
                     model.fit(
                         dataset=self.dataset,
                         val_size=val_size,
                         test_size=test_size,
                     )
-                    model_fcsts = model.predict(
-                        self.dataset, step_size=step_size, h=h, **data_kwargs
+                try:
+                    model_fcsts, model_cols = self._model_forecasts(
+                        model,
+                        model_name,
+                        quantiles_,
+                        level_,
+                        n_series=len(self.uids),
+                        dataset=self.dataset,
+                        step_size=step_size,
+                        h=h,
+                        **data_kwargs,
                     )
-                # Append predictions in memory placeholder
+                finally:
+                    if use_fitted:
+                        model.set_test_size(old_test_size)
+                cols.extend(model_cols)
                 fcsts_list.append(model_fcsts)
 
             fcsts = np.concatenate(fcsts_list, axis=-1)
@@ -2247,7 +2529,6 @@ class NeuralForecast:
             self._fitted = True
 
             # Add predictions to forecasts DataFrame
-            cols = self._get_model_names(add_level=self._add_level)
             if isinstance(self.uids, pl_Series):
                 fcsts = pl_DataFrame(dict(zip(cols, fcsts.T)))
             else:
@@ -2324,11 +2605,12 @@ class NeuralForecast:
             use_fitted (bool, optional): Evaluate the already-fitted model on `df` without retraining
                 (transfer-learning cross-validation). Requires a previous `fit` call, `refit=False`,
                 `use_init_models=False`, and `prediction_intervals=None`. Local scalers, if any, are
-                refit per series on `df` and the fitted state (model weights, stored dataset, scalers)
-                is restored after CV completes. Defaults to False.
+                refit on the history before the first forecast for each series. The fitted model,
+                dataset and scalers are restored after CV completes. Defaults to False.
             verbose (bool): Print processing steps.
             refit (bool or int): Retrain model for each cross validation window.
-                If False, the models are trained at the beginning and then used to predict each window.
+                If False, the models and local temporal scalers are fitted once using the history
+                before the first forecast, then reused for the remaining windows.
                 If positive int, the models are retrained every `refit` windows.
             id_col (str): Column that identifies each serie.
             time_col (str): Column that identifies each timestep, its values can be timestamps or integers. Defaults to 'ds'.
@@ -2448,6 +2730,8 @@ class NeuralForecast:
                 time_col=time_col,
                 target_col=target_col,
                 h=h,
+                level=level,
+                quantiles=quantiles,
                 **data_kwargs,
             )
         if df is None:
@@ -2536,29 +2820,15 @@ class NeuralForecast:
             )
         test_size = self.models[0].get_test_size()
 
-        quantiles_ = None
-        level_ = None
-        has_level = False
-        if level is not None:
-            has_level = True
-            if quantiles is not None:
-                raise ValueError("You can't set both level and quantiles.")
-            level_ = sorted(list(set(level)))
-            quantiles_ = level_to_quantiles(level_)
-            if self._cs_df is not None:
-                raise NotImplementedError(
-                    "One or more models has been trained with conformal prediction intervals. They are not supported for insample predictions. Set level=None"
-                )
-
-        if quantiles is not None:
-            if level is not None:
-                raise ValueError("You can't set both level and quantiles.")
-            quantiles_ = sorted(list(set(quantiles)))
-            level_ = quantiles_to_level(quantiles_)
-            if self._cs_df is not None:
-                raise NotImplementedError(
-                    "One or more models has been trained with conformal prediction intervals. They are not supported for insample predictions. Set quantiles=None"
-                )
+        quantiles_, level_ = self._prediction_quantiles(level, quantiles)
+        has_level = level is not None
+        if quantiles_ is not None and self._cs_df is not None:
+            arg = "level" if has_level else "quantiles"
+            raise NotImplementedError(
+                "One or more models has been trained with conformal prediction "
+                "intervals. They are not supported for insample predictions. "
+                f"Set {arg}=None"
+            )
 
         for model in self.models:
             if model.MULTIVARIATE:
@@ -2566,94 +2836,70 @@ class NeuralForecast:
                     f"Model {model} is multivariate. Insample predictions are not supported for multivariate models."
                 )
 
-        # Process each series separately
-        fcsts_dfs = []
-        trimmed_datasets = []
+        # Each series keeps its history up to `stop`, and its forecast span starts
+        # `forefront_offset` steps in so the windows end on the last insample step.
+        sizes = np.diff(self.dataset.indptr)
+        _, forefront_offsets = np.divmod(sizes - test_size - self.h, step_size)
+        starts = self.dataset.indptr[:-1]
+        stops = self.dataset.indptr[1:] - test_size
+        forecast_sizes = stops - starts - forefront_offsets
 
-        for i in range(self.dataset.n_groups):
-            # Calculate series-specific length and offset
-            series_length = self.dataset.indptr[i + 1] - self.dataset.indptr[i]
-            _, forefront_offset = np.divmod(
-                (series_length - test_size - self.h), step_size
-            )
+        times_idxs = np.concatenate(
+            [
+                np.arange(start + offset, stop)
+                for start, offset, stop in zip(starts, forefront_offsets, stops)
+            ]
+        )
+        fcsts_df = _insample_times(
+            times=self.ds[times_idxs],
+            uids=self.uids,
+            indptr=np.append(0, np.cumsum(forecast_sizes)),
+            h=self.h,
+            freq=self.freq,
+            step_size=step_size,
+            id_col=self.id_col,
+            time_col=self.time_col,
+        )
 
-            if test_size > 0 or forefront_offset > 0:
-                # Create single-series dataset
-                series_dataset = TimeSeriesDataset(
-                    temporal=self.dataset.temporal[
-                        self.dataset.indptr[i] : self.dataset.indptr[i + 1]
-                    ],
-                    temporal_cols=self.dataset.temporal_cols,
-                    static=None
-                    if self.dataset.static is None
-                    else self.dataset.static[i : i + 1],
-                    static_cols=self.dataset.static_cols,
-                    indptr=np.array([0, series_length]),
-                    y_idx=self.dataset.y_idx,
-                )
-                # Trim the series
-                trimmed_series = TimeSeriesDataset.trim_dataset(
-                    dataset=series_dataset,
-                    right_trim=test_size,
-                    left_trim=forefront_offset,
-                )
-
-                new_idxs = np.arange(
-                    self.dataset.indptr[i] + forefront_offset,
-                    self.dataset.indptr[i + 1] - test_size,
-                )
-                times = self.ds[new_idxs]
-            else:
-                trimmed_series = TimeSeriesDataset(
-                    temporal=self.dataset.temporal[
-                        self.dataset.indptr[i] : self.dataset.indptr[i + 1]
-                    ],
-                    temporal_cols=self.dataset.temporal_cols,
-                    static=None
-                    if self.dataset.static is None
-                    else self.dataset.static[i : i + 1],
-                    static_cols=self.dataset.static_cols,
-                    indptr=np.array([0, series_length]),
-                    y_idx=self.dataset.y_idx,
-                )
-                times = self.ds[self.dataset.indptr[i] : self.dataset.indptr[i + 1]]
-
-            series_fcsts_df = _insample_times(
-                times=times,
-                uids=self.uids[i : i + 1],
-                indptr=trimmed_series.indptr,
-                h=self.h,
-                freq=self.freq,
-                step_size=step_size,
-                id_col=self.id_col,
-                time_col=self.time_col,
-            )
-
-            fcsts_dfs.append(series_fcsts_df)
-            trimmed_datasets.append(trimmed_series)
-
-        # Combine all series forecasts DataFrames
-        fcsts_df = ufp.vertical_concat(fcsts_dfs)
+        # Series with the same trimmed length and forecast span produce the same
+        # windows, so they can be predicted together instead of one at a time.
+        groups: Dict[Tuple[int, int], List[int]] = {}
+        for i, key in enumerate(zip(stops - starts, forecast_sizes)):
+            groups.setdefault(key, []).append(i)
 
         h_backup = self.h
-        fcst_list = []
-        # Generate predictions for each dataset
-        for i, trimmed_dataset in enumerate(trimmed_datasets):
-            # Set test size to current series length
-            self.h = trimmed_dataset.max_size
+        series_fcsts: List[Optional[np.ndarray]] = [None] * self.dataset.n_groups
+        for (trimmed_size, forecast_size), idxs in groups.items():
+            idxs_arr = np.array(idxs)
+            temporal_idxs = np.concatenate(
+                [np.arange(starts[i], stops[i]) for i in idxs]
+            )
+            trimmed_dataset = TimeSeriesDataset(
+                temporal=self.dataset.temporal[temporal_idxs],
+                temporal_cols=self.dataset.temporal_cols,
+                static=None
+                if self.dataset.static is None
+                else self.dataset.static[idxs_arr],
+                static_cols=self.dataset.static_cols,
+                indptr=np.arange(len(idxs) + 1) * trimmed_size,
+                y_idx=self.dataset.y_idx,
+            )
+            # The forecast span excludes the earlier context kept in the dataset.
+            self.h = int(forecast_size)
             fcsts, cols = self._generate_forecasts(
                 dataset=trimmed_dataset,
-                uids=self.uids[i : i + 1],
+                uids=ufp.take_rows(self.uids, idxs_arr),
                 quantiles_=quantiles_,
                 level_=level_,
                 has_level=has_level,
                 step_size=step_size,
                 h=None,
             )
-            fcst_list.append(fcsts)
-
-        fcsts = np.vstack(fcst_list)
+            # Rows come out series by series, in the order of `idxs`.
+            for i, series_fcst in zip(idxs, np.split(fcsts, len(idxs))):
+                series_fcsts[i] = series_fcst
         self.h = h_backup
+        fcsts = np.vstack(series_fcsts)
 
         # Add original y values
         original_y = {
@@ -2683,7 +2929,6 @@ class NeuralForecast:
 
         return fcsts_df
 
-    # Save list of models with pytorch lightning save_checkpoint function
     def save(
         self,
         path: str,
@@ -2721,27 +2966,18 @@ class NeuralForecast:
             model_index = list(range(len(self.models)))
 
         fs, _, _ = fsspec.get_fs_token_paths(path)
-        if not fs.exists(path):
-            fs.makedirs(path)
-        else:
-            # Check if directory is empty to protect overwriting files
-            files = _fsspec_listdir(fs, path)
+        existing = _fsspec_listdir(fs, path) if fs.exists(path) else []
+        if existing and not overwrite:
+            raise Exception(
+                "Directory is not empty. Set `overwrite=True` to overwrite files."
+            )
 
-            # Checking if the list is empty or not
-            if files:
-                if not overwrite:
-                    raise Exception(
-                        "Directory is not empty. Set `overwrite=True` to overwrite files."
-                    )
-                else:
-                    fs.rm(path, recursive=True)
-                    fs.mkdir(path)
-
-        # Save models
+        # Encode everything first: a failure must not leave an existing
+        # artifact half-deleted.
+        payloads = {}
         count_names = {"model": 0}
         alias_to_model = {}
         for i, model in enumerate(self.models):
-            # Skip model if not in list
             if i not in model_index:
                 continue
 
@@ -2756,11 +2992,9 @@ class NeuralForecast:
                 )
             alias_to_model[model_name] = model_class_name
             count_names[model_name] = count_names.get(model_name, -1) + 1
-            model.save(f"{path}/{model_name}_{count_names[model_name]}.ckpt")
-        with fsspec.open(f"{path}/alias_to_model.pkl", "wb") as f:
-            pickle.dump(alias_to_model, f)
+            filename = f"{model_name}_{count_names[model_name]}.safetensors"
+            payloads[filename] = model.serialize()
 
-        # Save dataset
         if save_dataset and hasattr(self, "dataset"):
             if isinstance(self.dataset, _FilesDataset):
                 raise ValueError(
@@ -2768,15 +3002,15 @@ class NeuralForecast:
                     "You can set `save_dataset=False` and use the `df` argument in the predict method after loading "
                     "this model to use it for inference."
                 )
-            with fsspec.open(f"{path}/dataset.pkl", "wb") as f:
-                pickle.dump(self.dataset, f)
+            dataset_meta, dataset_tensors = encode_dataset(self.dataset)
+            payloads["dataset.safetensors"] = save_tensors(dataset_tensors, {})
+            payloads["dataset.json"] = json.dumps(dataset_meta).encode()
         elif save_dataset:
             raise Exception(
                 "You need to have a stored dataset to save it, \
                              set `save_dataset=False` to skip saving dataset."
             )
 
-        # Save configuration and parameters
         config_dict = {
             "h": self.h,
             "freq": self.freq,
@@ -2796,31 +3030,66 @@ class NeuralForecast:
 
         if save_dataset:
             config_dict.update(
-                {
-                    "uids": self.uids,
-                    "last_dates": self.last_dates,
-                    "ds": self.ds,
-                }
+                {"uids": self.uids, "last_dates": self.last_dates, "ds": self.ds}
             )
 
-        with fsspec.open(f"{path}/configuration.pkl", "wb") as f:
-            pickle.dump(config_dict, f)
+        # Says which class each checkpoint holds; folding it in here removes the
+        # file that used to be the first thing `load` read.
+        config_dict["alias_to_model"] = alias_to_model
+        # Arrays go to a sidecar; `ds` has one entry per training row, and JSON
+        # lists of it are both slower and ~2.7x larger.
+        encoded, config_tensors = encode_mapping(config_dict)
+        payloads["configuration.json"] = json.dumps(
+            {"nf_format": "2", "configuration": encoded}
+        ).encode()
+        if config_tensors:
+            payloads["configuration.safetensors"] = save_tensors(config_tensors, {})
+
+        if existing:
+            fs.rm(path, recursive=True)
+        if not fs.exists(path):
+            fs.makedirs(path)
+        for filename, blob in payloads.items():
+            with fsspec.open(f"{path}/{filename}", "wb") as f:
+                f.write(blob)
 
     @staticmethod
-    def load(path, verbose=False, **kwargs):
+    def load(
+        path,
+        verbose=False,
+        allow_pickle=False,
+        trust_remote=False,
+        **kwargs,
+    ):
         """Load NeuralForecast
 
         `core.NeuralForecast`'s method to load checkpoint from path.
 
+        Directories saved by this version hold safetensors weights and JSON
+        metadata, and are loaded without executing any code they contain. Legacy
+        directories hold pickles:
+
+        - with ``allow_pickle=True`` they are read with `pickle.load`, which
+          **executes arbitrary code contained in those files**;
+        - with ``allow_pickle=False`` the sidecars are read through a restricted
+          unpickler, and a legacy ``dataset.pkl`` is refused outright because no
+          restricted reader for it can exist.
+
         Args:
             path (str): Directory with stored artifacts.
             verbose (bool): Defaults to False.
-            **kwargs: Additional keyword arguments to be passed to the function
-                `load_from_checkpoint`.
+            allow_pickle (bool): Permit the unrestricted legacy read. Defaults to
+                False.
+            trust_remote (bool): Permit loading from a non-local path. Defaults to
+                False.
+            **kwargs: Additional keyword arguments to be passed to each model's
+                `load`.
 
         Returns:
             result (NeuralForecast): Instantiated `NeuralForecast` class.
         """
+        ensure_trusted_path(path, trust_remote)
+
         # Standardize path without '/'
         if path[-1] == "/":
             path = path[:-1]
@@ -2830,25 +3099,46 @@ class NeuralForecast:
             f.split("/")[-1] for f in _fsspec_listdir(fs, path) if fs.isfile(f)
         ]
 
-        # Load models
-        models_ckpt = [f for f in files if f.endswith(".ckpt")]
-        if len(models_ckpt) == 0:
-            raise Exception("No model found in directory.")
+        # The reader picks the format from which files are present; a stray
+        # legacy file never downgrades a v2 directory.
+        is_v2 = "configuration.json" in files
+
+        if not is_v2 and not allow_pickle and "dataset.pkl" in files:
+            # Fail first: nothing here can be read safely.
+            raise _v1_dataset_refusal(f"{path}/dataset.pkl")
 
         if verbose:
             print(10 * "-" + " Loading models " + 10 * "-")
-        models = []
-        try:
-            with fsspec.open(f"{path}/alias_to_model.pkl", "rb") as f:
-                alias_to_model = pickle.load(f)
-        except FileNotFoundError:
-            alias_to_model = {}
+        if is_v2:
+            config_dict = _load_v2_configuration(path, files)
+            alias_to_model = config_dict.pop("alias_to_model", {})
+            model_files = sorted(f for f in files if f.endswith(".safetensors"))
+            model_files = [
+                f
+                for f in model_files
+                if f not in ("dataset.safetensors", "configuration.safetensors")
+            ]
+        else:
+            alias_to_model = _load_v1_alias_to_model(path, allow_pickle)
+            model_files = [f for f in files if f.endswith(".ckpt")]
 
-        for model in models_ckpt:
-            model_name = "_".join(model.split("_")[:-1])
+        if not model_files:
+            raise Exception("No model found in directory.")
+
+        models = []
+        for model_file in model_files:
+            model_name = "_".join(model_file.split("_")[:-1])
             model_class_name = alias_to_model.get(model_name, model_name)
+            if model_class_name not in MODEL_FILENAME_DICT:
+                raise ValueError(
+                    f"Cannot load {model_file}: {model_class_name!r} is not a "
+                    f"known model."
+                )
             loaded_model = MODEL_FILENAME_DICT[model_class_name].load(
-                f"{path}/{model}", **kwargs
+                f"{path}/{model_file}",
+                allow_pickle=allow_pickle,
+                trust_remote=True,  # the directory itself was already checked
+                **kwargs,
             )
             loaded_model.alias = model_name
             models.append(loaded_model)
@@ -2857,27 +3147,19 @@ class NeuralForecast:
 
         if verbose:
             print(10 * "-" + " Loading dataset " + 10 * "-")
-        # Load dataset
-        try:
-            with fsspec.open(f"{path}/dataset.pkl", "rb") as f:
-                dataset = pickle.load(f)
-            if verbose:
-                print("Dataset loaded.")
-        except FileNotFoundError:
-            dataset = None
-            if verbose:
-                print("No dataset found in directory.")
-
+        if is_v2:
+            dataset = _load_v2_dataset(path, files, trust_remote)
+        else:
+            dataset = _load_v1_dataset(path, files, allow_pickle)
         if verbose:
-            print(10 * "-" + " Loading configuration " + 10 * "-")
-        # Load configuration
-        try:
-            with fsspec.open(f"{path}/configuration.pkl", "rb") as f:
-                config_dict = pickle.load(f)
+            print("Dataset loaded." if dataset is not None else "No dataset found in directory.")
+
+        if not is_v2:
+            if verbose:
+                print(10 * "-" + " Loading configuration " + 10 * "-")
+            config_dict = _load_v1_configuration(path, allow_pickle)
             if verbose:
                 print("Configuration loaded.")
-        except FileNotFoundError:
-            raise Exception("No configuration found in directory.")
 
         # in 1.6.4, `local_scaler_type` / `scalers_` lived on the dataset.
         # in order to preserve backwards-compatibility, we check to see if these are found on the dataset
@@ -2999,129 +3281,103 @@ class NeuralForecast:
     ) -> np.array:
         fcsts_list: List = []
         cols = []
-        count_names = {"model": 0}
-        for model in self.models:
-            model_name = repr(model)
-            count_names[model_name] = count_names.get(model_name, -1) + 1
-            if count_names[model_name] > 0:
-                model_name += str(count_names[model_name])
-
+        for model, model_name in self._models_with_names():
             old_test_size = model.get_test_size()
-            model.set_test_size(
-                h if h is not None else self.h
-            )  # To predict h steps ahead
-
-            # Predict for every quantile or level if requested and the loss function supports it
-            # case 1: DistributionLoss and MixtureLosses
-            if (
-                quantiles_ is not None
-                and not isinstance(model.loss, (IQLoss, HuberIQLoss))
-                and hasattr(model.loss, "update_quantile")
-                and callable(model.loss.update_quantile)
-            ):
-                model_fcsts = model.predict(
-                    dataset=dataset, quantiles=quantiles_, h=h, **data_kwargs
-                )
-                fcsts_list.append(model_fcsts)
-                col_names = []
-                for i, quantile in enumerate(quantiles_):
-                    col_name = self._get_column_name(model_name, quantile, has_level)
-                    if i == 0:
-                        col_names.extend([f"{model_name}", col_name])
-                    else:
-                        col_names.extend([col_name])
-                if hasattr(model.loss, "return_params") and model.loss.return_params:
-                    cols.extend(
-                        col_names
-                        + [
-                            model_name + param_name
-                            for param_name in model.loss.param_names
-                        ]
-                    )
-                else:
-                    cols.extend(col_names)
-            # case 2: IQLoss
-            elif quantiles_ is not None and isinstance(
-                model.loss, (IQLoss, HuberIQLoss)
-            ):
-                # IQLoss does not give monotonically increasing quantiles, so we apply a hack: compute all quantiles, and take the quantile over the quantiles
-                quantiles_iqloss = [
-                    0.01,
-                    0.05,
-                    0.1,
-                    0.2,
-                    0.3,
-                    0.5,
-                    0.7,
-                    0.8,
-                    0.9,
-                    0.95,
-                    0.99,
-                ]
-                fcsts_list_iqloss = []
-                for i, quantile in enumerate(quantiles_iqloss):
-                    model_fcsts = model.predict(
-                        dataset=dataset, quantiles=[quantile], h=h, **data_kwargs
-                    )
-                    fcsts_list_iqloss.append(model_fcsts)
-                fcsts_iqloss = np.concatenate(fcsts_list_iqloss, axis=-1)
-
-                # Get the actual requested quantiles
-                model_fcsts = np.quantile(fcsts_iqloss, quantiles_, axis=-1).T
-                fcsts_list.append(model_fcsts)
-
-                # Get the right column names
-                col_names = []
-                for i, quantile in enumerate(quantiles_):
-                    col_name = self._get_column_name(model_name, quantile, has_level)
-                    col_names.extend([col_name])
-                cols.extend(col_names)
-            # case 3: PointLoss via prediction intervals
-            elif quantiles_ is not None and model.loss.outputsize_multiplier == 1:
-                if self.prediction_intervals is None:
-                    raise AttributeError(
-                        f"You have trained {model_name} with loss={type(model.loss).__name__}(). \n"
-                        " You then must set `prediction_intervals` during fit to use level or quantiles during predict."
-                    )
-                model_fcsts = model.predict(
-                    dataset=dataset, quantiles=quantiles_, h=h, **data_kwargs
-                )
-                prediction_interval_method = get_prediction_interval_method(
-                    self.prediction_intervals.method
-                )
-                fcsts_with_intervals, out_cols = prediction_interval_method(
-                    model_fcsts,
-                    self._cs_df,
-                    model=model_name,
-                    level=level_ if has_level else None,
-                    cs_n_windows=self.prediction_intervals.n_windows,
+            model.set_test_size(h if h is not None else self.h)
+            try:
+                model_fcsts, model_cols = self._model_forecasts(
+                    model,
+                    model_name,
+                    quantiles_,
+                    level_ if has_level else None,
                     n_series=len(uids),
-                    horizon=self.h,
-                    quantiles=quantiles_ if not has_level else None,
+                    prediction_intervals=getattr(self, "prediction_intervals", None),
+                    dataset=dataset,
+                    h=h,
+                    **data_kwargs,
                 )
-                fcsts_list.append(fcsts_with_intervals)
-                cols.extend([model_name] + out_cols)
-            # base case: quantiles or levels are not supported or provided as arguments
-            else:
-                model_fcsts = model.predict(dataset=dataset, h=h, **data_kwargs)
-                fcsts_list.append(model_fcsts)
-                cols.extend(model_name + n for n in model.loss.output_names)
-            model.set_test_size(old_test_size)  # Set back to original value
-        fcsts = np.concatenate(fcsts_list, axis=-1)
+            finally:
+                model.set_test_size(old_test_size)
+            fcsts_list.append(model_fcsts)
+            cols.extend(model_cols)
+        return np.concatenate(fcsts_list, axis=-1), cols
 
-        return fcsts, cols
+    @staticmethod
+    def _prediction_quantiles(level, quantiles):
+        if level is not None:
+            if quantiles is not None:
+                raise ValueError("You can't set both level and quantiles.")
+            level = sorted(set(level))
+            return level_to_quantiles(level), level
+        if quantiles is not None:
+            return sorted(set(quantiles)), None
+        return None, None
+
+    def _model_forecasts(
+        self,
+        model,
+        model_name,
+        quantiles,
+        level,
+        *,
+        n_series,
+        prediction_intervals=None,
+        **predict_kwargs,
+    ):
+        has_level = level is not None
+        if quantiles is not None and isinstance(model.loss, (IQLoss, HuberIQLoss)):
+            # Implicit quantile models predict one level per forward pass.
+            forecasts = [
+                model.predict(quantiles=[q], **predict_kwargs) for q in quantiles
+            ]
+            cols = [self._get_column_name(model_name, q, has_level) for q in quantiles]
+            forecasts = np.concatenate(forecasts, axis=-1)
+            return uncross_quantiles(forecasts, quantiles), cols
+
+        update_quantile = getattr(model.loss, "update_quantile", None)
+        if quantiles is not None and callable(update_quantile):
+            forecasts = model.predict(quantiles=quantiles, **predict_kwargs)
+            cols = [model_name] + [
+                self._get_column_name(model_name, q, has_level) for q in quantiles
+            ]
+            if getattr(model.loss, "return_params", False):
+                cols.extend(model_name + name for name in model.loss.param_names)
+            return forecasts, cols
+
+        if quantiles is not None and model.loss.outputsize_multiplier == 1:
+            if prediction_intervals is None:
+                loss_name = type(model.loss).__name__
+                raise AttributeError(
+                    f"You have trained {model_name} with loss={loss_name}(). \n"
+                    " You then must set `prediction_intervals` during fit to use "
+                    "level or quantiles during predict."
+                )
+            forecasts = model.predict(quantiles=quantiles, **predict_kwargs)
+            interval_method = get_prediction_interval_method(
+                prediction_intervals.method
+            )
+            forecasts, cols = interval_method(
+                forecasts,
+                self._cs_df,
+                model=model_name,
+                level=level if has_level else None,
+                cs_n_windows=prediction_intervals.n_windows,
+                n_series=n_series,
+                horizon=self.h,
+                quantiles=quantiles if not has_level else None,
+            )
+            return forecasts, [model_name] + cols
+
+        return model.predict(**predict_kwargs), [
+            model_name + name for name in model.loss.output_names
+        ]
 
     @staticmethod
     def _get_column_name(model_name, quantile, has_level) -> str:
         if not has_level:
-            col_name = f"{model_name}_ql{quantile}"
-        elif quantile < 0.5:
-            level_lo = int(round(100 - 200 * quantile))
-            col_name = f"{model_name}-lo-{level_lo}"
-        elif quantile > 0.5:
-            level_hi = int(round(100 - 200 * (1 - quantile)))
-            col_name = f"{model_name}-hi-{level_hi}"
-        else:
-            col_name = f"{model_name}-median"
-
-        return col_name
+            return f"{model_name}_ql{quantile}"
+        if quantile == 0.5:
+            return f"{model_name}-median"
+        level = _format_level(100 - 200 * min(quantile, 1 - quantile))
+        side = "lo" if quantile < 0.5 else "hi"
+        return f"{model_name}-{side}-{level}"
