@@ -26,7 +26,7 @@ BasePointLoss(
 )
 ```
 
-Bases: <code>[Module](#torch.nn.Module)</code>
+Bases: <code>[\_BaseLoss](#neuralforecast.losses.pytorch._BaseLoss)</code>
 
 Base class for point loss functions.
 
@@ -368,9 +368,9 @@ __call__(y, y_hat, y_insample, mask=None)
 
 Name | Type | Description | Default
 ---- | ---- | ----------- | -------
-`y` | <code>[Tensor](#torch.Tensor)</code> | Tensor (batch_size, output_size), Actual values. | *required*
-`y_hat` | <code>[Tensor](#torch.Tensor)</code> | Tensor (batch_size, output_size)), Predicted values. | *required*
-`y_insample` | <code>[Tensor](#torch.Tensor)</code> | Tensor (batch_size, input_size), Actual insample values. | *required*
+`y` | <code>[Tensor](#torch.Tensor)</code> | Tensor [B, h, N], Actual values. | *required*
+`y_hat` | <code>[Tensor](#torch.Tensor)</code> | Tensor [B, h, N], Predicted values. | *required*
+`y_insample` | <code>[Tensor](#torch.Tensor)</code> | Tensor [B, L, N], Actual insample values. | *required*
 `mask` | <code>[Union](#typing.Union)\[[Tensor](#torch.Tensor), None\]</code> | Tensor, Specifies date stamps per serie to consider in loss. | <code>None</code>
 
 **Returns:**
@@ -684,7 +684,7 @@ DistributionLoss(
 )
 ```
 
-Bases: <code>[Module](#torch.nn.Module)</code>
+Bases: <code>[\_BaseLoss](#neuralforecast.losses.pytorch._BaseLoss)</code>
 
 DistributionLoss
 
@@ -782,7 +782,7 @@ PMM(
 )
 ```
 
-Bases: <code>[Module](#torch.nn.Module)</code>
+Bases: <code>[\_BaseLoss](#neuralforecast.losses.pytorch._BaseLoss)</code>
 
 Poisson Mixture Mesh
 
@@ -863,7 +863,7 @@ GMM(
 )
 ```
 
-Bases: <code>[Module](#torch.nn.Module)</code>
+Bases: <code>[\_BaseLoss](#neuralforecast.losses.pytorch._BaseLoss)</code>
 
 Gaussian Mixture Mesh
 
@@ -947,7 +947,7 @@ NBMM(
 )
 ```
 
-Bases: <code>[Module](#torch.nn.Module)</code>
+Bases: <code>[\_BaseLoss](#neuralforecast.losses.pytorch._BaseLoss)</code>
 
 Negative Binomial Mixture Mesh
 
@@ -1104,7 +1104,7 @@ increase resistance to outliers.
 ```math
 L_{c}(y_{\tau},\; \hat{y}_{\tau})
 =\begin{cases}{
-\frac{c^{2}}{6}} \left[1-(\frac{y_{\tau}-\hat{y}_{\tau}}{c})^{2} \right]^{3}    \;\text{for } |y_{\tau}-\hat{y}_{\tau}|\leq c \\
+\frac{c^{2}}{6}} \left[1-\left(1-(\frac{y_{\tau}-\hat{y}_{\tau}}{c})^{2}\right)^{3}\right]    \;\text{for } |y_{\tau}-\hat{y}_{\tau}|\leq c \\
 \frac{c^{2}}{6} \qquad \text{otherwise.}  \end{cases}
 ```
 
@@ -1117,7 +1117,7 @@ may need help to converge during optimization. It is advisable to employ small l
 Name | Type | Description | Default
 ---- | ---- | ----------- | -------
 `c` | <code>[float](#float)</code> | Specifies the Tukey loss' threshold on which residuals are no longer considered. Defaults to 4.685. | <code>4.685</code>
-`normalize` | <code>[bool](#bool)</code> | Wether normalization is performed within Tukey loss' computation. Defaults to True. | <code>True</code>
+`normalize` | <code>[bool](#bool)</code> | Whether to divide residuals by the standard deviation of `y_insample`, separately for each window and series, so that `c` is measured in standard deviations of the input window. A constant input window leaves the residuals unscaled. Requires `y_insample`. Defaults to True. | <code>True</code>
 
 <details class="references" open markdown="1">
 <summary>References</summary>
@@ -1138,6 +1138,7 @@ Name | Type | Description | Default
 ---- | ---- | ----------- | -------
 `y` | <code>[Tensor](#torch.Tensor)</code> | Actual values. | *required*
 `y_hat` | <code>[Tensor](#torch.Tensor)</code> | Predicted values. | *required*
+`y_insample` | <code>[Union](#typing.Union)\[[Tensor](#torch.Tensor), None\]</code> | Input window values, used to normalize the residuals. Required when `normalize=True`. Defaults to None. | <code>None</code>
 `mask` | <code>[Union](#typing.Union)\[[Tensor](#torch.Tensor), None\]</code> | Specifies date stamps per serie to consider in loss. Defaults to None. | <code>None</code>
 
 **Returns:**
