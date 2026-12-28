@@ -3,7 +3,7 @@ __all__ = ['RNN', 'GRU', 'LSTM', 'TCN', 'DeepAR', 'DilatedRNN',
            'TFT', 'VanillaTransformer', 'Informer', 'Autoformer', 'PatchTST', 'FEDformer',
            'StemGNN', 'HINT', 'TimesNet', 'TimeLLM', 'TSMixer', 'TSMixerx', 'MLPMultivariate',
            'iTransformer', 'BiTCN', 'TiDE', 'DeepNPTS', 'SOFTS', 'SOFTSSharp', 'TimeMixer', 'KAN', 'RMoK',
-           'TimeXer', 'xLSTM', 'XLinear'
+           'TimeXer', 'xLSTM', 'XLinear', 'Fredformer'
            ]
 
 from .rnn import RNN
@@ -24,6 +24,7 @@ from .vanillatransformer import VanillaTransformer
 from .informer import Informer
 from .autoformer import Autoformer
 from .fedformer import FEDformer
+from .fredformer import Fredformer
 from .patchtst import PatchTST
 from .hint import HINT
 from .timesnet import TimesNet
