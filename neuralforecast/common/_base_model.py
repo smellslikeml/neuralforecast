@@ -781,7 +781,7 @@ class BaseModel(pl.LightningModule, metaclass=_RNGIsolatedMeta):
         self.max_steps = max_steps
         self.num_lr_decays = num_lr_decays
         self.lr_decay_steps = (
-            max(max_steps // self.num_lr_decays, 1) if self.num_lr_decays > 0 else 10e7
+            max(max_steps // self.num_lr_decays, 1) if self.num_lr_decays > 0 else 10**7
         )
         self.early_stop_patience_steps = early_stop_patience_steps
         self.val_monitor = val_monitor

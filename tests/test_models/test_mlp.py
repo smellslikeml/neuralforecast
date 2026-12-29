@@ -72,6 +72,24 @@ def test_validation_step(setup_module):
                                 y_hat_w_val, decimal=4)
 
 
+def test_lr_decay_steps_is_int_on_default_config():
+    # num_lr_decays <= 0 (0 is BaseModel's default; MLP's is -1) takes the
+    # fallback branch, which used to produce the float 10e7 and crashed
+    # StepLR on torch versions that validate step_size as an integer.
+    model = MLP(h=2, input_size=4, max_steps=5)
+    assert model.num_lr_decays == -1
+    assert isinstance(model.lr_decay_steps, int)
+    assert model.lr_decay_steps == 10**7
+
+    model = MLP(h=2, input_size=4, max_steps=5, num_lr_decays=0)
+    assert isinstance(model.lr_decay_steps, int)
+    assert model.lr_decay_steps == 10**7
+
+    # The num_lr_decays > 0 branch is unchanged and already produces an int.
+    model = MLP(h=2, input_size=4, max_steps=5, num_lr_decays=2)
+    assert model.lr_decay_steps == 2
+
+
 def test_automlp():
     # Unit test to test that Auto* model contains all required arguments from BaseAuto
     check_args(AutoMLP, exclude_args=['cls_model'])
